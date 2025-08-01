@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Image Scanner - Product Information Extractor</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <h1>Image Scanner</h1>
+            <p>Upload product images to extract information automatically</p>
+        </header>
+
+        <section class="upload-section">
+            <form id="uploadForm" class="upload-form" enctype="multipart/form-data">
+                <div class="file-input-wrapper">
+                    <input type="file" id="imageInput" class="file-input" accept="image/*" required>
+                    <label for="imageInput" class="file-input-label">Choose Image</label>
+                </div>
+                <div id="imagePreview" class="image-preview"></div>
+                <button type="submit" class="submit-btn" id="submitBtn" disabled>
+                    Scan Image
+                </button>
+                <div class="loading" id="loading">Processing image...</div>
+                <div class="error-message" id="errorMessage"></div>
+                <div class="success-message" id="successMessage"></div>
+            </form>
+        </section>
+
+        <section class="products-section">
+            <h2>Scanned Products</h2>
+            <div class="products-grid" id="productsGrid">
+                <!-- Products will be dynamically inserted here -->
+            </div>
+        </section>
+    </div>
+
+    <!-- Image Preview Modal -->
+    <div id="imageModal" class="modal">
+        <span class="close">&times;</span>
+        <img class="modal-content" id="modalImage">
+        <div id="modalCaption"></div>
+    </div>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', function() {
+            const uploadForm = document.getElementById('uploadForm');
+            const imageInput = document.getElementById('imageInput');
+            const imagePreview = document.getElementById('imagePreview');
+            const submitBtn = document.getElementById('submitBtn');
+            const loading = document.getElementById('loading');
+            const errorMessage = document.getElementById('errorMessage');
+            const successMessage = document.getElementById('successMessage');
+            const productsGrid = document.getElementById('productsGrid');
+            const modal = document.getElementById('imageModal');
+            const modalImg = document.getElementById('modalImage');
+            const modalCaption = document.getElementById('modalCaption');
+            const closeBtn = document.querySelector('.close');
+
+            // Show selected file preview
+            imageInput.addEventListener('change', function() {
+                const file = this.files[0];
+                if (file) {
+                    const reader = new FileReader();
+                    reader.onload = function(e) {
+                        imagePreview.innerHTML = `<img src="${e.target.result}" alt="Preview" class="preview-image">`;
+                    }
+                    reader.readAsDataURL(file);
+                    submitBtn.disabled = false;
+                    errorMessage.style.display = 'none';
+                    successMessage.style.display = 'none';
+                } else {
+                    imagePreview.innerHTML = '';
+                    submitBtn.disabled = true;
+                }
+            });
+
+            // Handle form submission
+            uploadForm.addEventListener('submit', async function(e) {
+                e.preventDefault();
+                
+                if (!imageInput.files.length) {
+                    errorMessage.textContent = 'Please select an image first';
+                    errorMessage.style.display = 'block';
+                    return;
+                }
+
+                const formData = new FormData();
+                formData.append('image', imageInput.files[0]);
+
+                // Show loading state
+                loading.classList.add('active');
+                submitBtn.disabled = true;
+                errorMessage.style.display = 'none';
+                successMessage.style.display = 'none';
+
+                try {
+                    const response = await fetch('/api/scan', {
+                        method: 'POST',
+                        body: formData
+                    });
+
+                    const data = await response.json();
+
+                    if (!response.ok) {
+                        throw new Error(data.error || 'Failed to process image');
+                    }
+
+                    // Show success message
+                    successMessage.textContent = 'Image processed successfully!';
+                    successMessage.style.display = 'block';
+                    
+                    // Reset form
+                    uploadForm.reset();
+                    imagePreview.innerHTML = '';
+                    submitBtn.disabled = true;
+
+                    // Refresh products list
+                    await loadProducts();
+
+                } catch (error) {
+                    console.error('Error processing image:', error);
+                    errorMessage.textContent = error.message || 'Failed to process image';
+                    errorMessage.style.display = 'block';
+                } finally {
+                    loading.classList.remove('active');
+                    submitBtn.disabled = false;
+                }
+            });
+
+            // Function to load and display products
+            async function loadProducts() {
+                try {
+                    const response = await fetch('/api/products');
+                    const products = await response.json();
+
+                    productsGrid.innerHTML = products.map(product => `
+                        <div class="product-card">
+                            ${product.image_url ? 
+                                `<div class="product-image">
+                                    <img src="${product.image_url}" alt="${product.product_name}" class="thumbnail" onclick="openModal('${product.image_url}', '${product.product_name}')">
+                                </div>` : ''
+                            }
+                            <div class="product-info">
+                                <h3>${product.product_name}</h3>
+                                <p><strong>Expiration Date:</strong> ${product.expiration_date || 'N/A'}</p>
+                                <p><strong>Quantity:</strong> ${product.quantity || 'N/A'}</p>
+                                <p><strong>Scanned:</strong> ${new Date(product.created_at).toLocaleDateString()}</p>
+                            </div>
+                        </div>
+                    `).join('');
+
+                } catch (error) {
+                    console.error('Failed to load products:', error);
+                    errorMessage.textContent = 'Failed to load products';
+                    errorMessage.style.display = 'block';
+                }
+            }
+
+            // Image modal functionality
+            window.openModal = function(src, caption) {
+                modal.style.display = "block";
+                modalImg.src = src;
+                modalCaption.textContent = caption;
+            }
+
+            // Close modal when clicking the close button
+            closeBtn.onclick = function() {
+                modal.style.display = "none";
+            }
+
+            // Close modal when clicking outside
+            window.onclick = function(event) {
+                if (event.target == modal) {
+                    modal.style.display = "none";
+                }
+            }
+
+            // Close modal when pressing escape key
+            document.addEventListener('keydown', function(event) {
+                if (event.key === 'Escape' && modal.style.display === "block") {
+                    modal.style.display = "none";
+                }
+            });
+
+            // Load products on page load
+            loadProducts();
+        });
+    </script>
+</body>
+</html> 
