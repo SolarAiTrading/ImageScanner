@@ -1,6 +1,7 @@
-from flask import Flask, request, jsonify, render_template, url_for, send_file
+from flask import Flask, request, jsonify, render_template, url_for, send_file, redirect, flash
 from flask_sqlalchemy import SQLAlchemy
 from flask_cors import CORS
+from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from datetime import datetime
 import os
 from dotenv import load_dotenv
@@ -11,6 +12,8 @@ import json
 import base64
 import uuid
 from werkzeug.utils import secure_filename
+from werkzeug.security import generate_password_hash, check_password_hash
+import re
 
 # Load environment variables
 load_dotenv()
@@ -21,6 +24,7 @@ if not api_key:
     raise ValueError("CLAUDE_API_KEY environment variable is not set")
 
 app = Flask(__name__)
+app.secret_key = os.getenv('SECRET_KEY', 'your-secret-key-here')  # Change this in production
 CORS(app)
 
 # Configure PostgreSQL database
@@ -29,25 +33,54 @@ app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
 
 db = SQLAlchemy(app)
+login_manager = LoginManager()
+login_manager.init_app(app)
+login_manager.login_view = 'login'
 
 # Initialize Claude client
 client = Anthropic(api_key=api_key)
 
-# Error handler for all exceptions
-@app.errorhandler(Exception)
-def handle_error(error):
-    print(f"Error occurred: {str(error)}")
-    return jsonify({'error': str(error)}), 500
+class User(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(200), nullable=False)
+    name = db.Column(db.String(100), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    is_admin = db.Column(db.Boolean, default=False)
+    products = db.relationship('Product', backref='user', lazy=True)
 
-# Database Model
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+
+    @staticmethod
+    def validate_email(email):
+        pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+        return re.match(pattern, email) is not None
+
+    @staticmethod
+    def validate_password(password):
+        if len(password) < 8:
+            return False, "Password must be at least 8 characters long"
+        if not re.search(r'[A-Z]', password):
+            return False, "Password must contain at least one uppercase letter"
+        if not re.search(r'[a-z]', password):
+            return False, "Password must contain at least one lowercase letter"
+        if not re.search(r'\d', password):
+            return False, "Password must contain at least one number"
+        return True, "Password is valid"
+
 class Product(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     product_name = db.Column(db.String(200), nullable=False)
     expiration_date = db.Column(db.Date, nullable=True)
     quantity = db.Column(db.String(50), nullable=True)
-    image_data = db.Column(db.LargeBinary, nullable=True)  # Store image as binary
-    image_mime_type = db.Column(db.String(50), nullable=True)  # Store image MIME type
+    image_data = db.Column(db.LargeBinary, nullable=True)
+    image_mime_type = db.Column(db.String(50), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
 
     def to_dict(self):
         return {
@@ -56,7 +89,8 @@ class Product(db.Model):
             'expiration_date': self.expiration_date.strftime('%m/%d/%Y') if self.expiration_date else None,
             'quantity': self.quantity,
             'image_url': url_for('get_image', product_id=self.id) if self.image_data else None,
-            'created_at': self.created_at.isoformat()
+            'created_at': self.created_at.isoformat(),
+            'user_id': self.user_id
         }
 
 def save_image_to_db(file):
@@ -91,30 +125,78 @@ def save_image_to_db(file):
     except Exception as e:
         raise ValueError(f"Failed to process image: {str(e)}")
 
-@app.route('/api/images/<int:product_id>')
-def get_image(product_id):
-    try:
-        print(f"Fetching image for product ID: {product_id}")
-        product = Product.query.get_or_404(product_id)
-        if not product.image_data:
-            print(f"No image data found for product ID: {product_id}")
-            return jsonify({'error': 'No image found'}), 404
-            
-        print(f"Serving image for product ID: {product_id}, MIME type: {product.image_mime_type}")
-        return send_file(
-            io.BytesIO(product.image_data),
-            mimetype=product.image_mime_type,
-            download_name=f"product_{product_id}.jpg"
-        )
-    except Exception as e:
-        print(f"Error serving image for product ID {product_id}: {str(e)}")
-        return jsonify({'error': str(e)}), 500
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        try:
+            data = request.get_json()
+            email = data.get('email')
+            password = data.get('password')
+            name = data.get('name')
+
+            if not all([email, password, name]):
+                return jsonify({'error': 'All fields are required'}), 400
+
+            if not User.validate_email(email):
+                return jsonify({'error': 'Invalid email format'}), 400
+
+            if User.query.filter_by(email=email).first():
+                return jsonify({'error': 'Email already registered'}), 400
+
+            is_valid, msg = User.validate_password(password)
+            if not is_valid:
+                return jsonify({'error': msg}), 400
+
+            user = User(email=email, name=name)
+            user.set_password(password)
+            db.session.add(user)
+            db.session.commit()
+
+            return jsonify({'message': 'Registration successful'}), 201
+
+        except Exception as e:
+            db.session.rollback()
+            return jsonify({'error': str(e)}), 500
+
+    return render_template('register.html')
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        try:
+            data = request.get_json()
+            email = data.get('email')
+            password = data.get('password')
+
+            user = User.query.filter_by(email=email).first()
+            if user and user.check_password(password):
+                login_user(user)
+                return jsonify({'message': 'Login successful'}), 200
+            else:
+                return jsonify({'error': 'Invalid email or password'}), 401
+
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
+
+    return render_template('login.html')
+
+@app.route('/logout')
+@login_required
+def logout():
+    logout_user()
+    return jsonify({'message': 'Logout successful'}), 200
 
 @app.route('/')
+@login_required
 def index():
     return render_template('index.html')
 
 @app.route('/api/scan', methods=['POST'])
+@login_required
 def scan_image():
     try:
         if 'image' not in request.files:
@@ -241,7 +323,8 @@ def scan_image():
                     expiration_date=datetime.strptime(result.get('expiration_date', ''), '%m/%d/%Y').date() if result.get('expiration_date') else None,
                     quantity=result.get('quantity', 'Unknown'),
                     image_data=image_data,
-                    image_mime_type=mime_type
+                    image_mime_type=mime_type,
+                    user_id=current_user.id  # Add this line
                 )
                 db.session.add(product)
                 db.session.commit()
@@ -260,12 +343,34 @@ def scan_image():
         return jsonify({'error': f'Server error: {str(e)}'}), 500
 
 @app.route('/api/products', methods=['GET'])
+@login_required
 def get_products():
     try:
-        products = Product.query.order_by(Product.created_at.desc()).all()
+        # Only get products for the current user
+        products = Product.query.filter_by(user_id=current_user.id).order_by(Product.created_at.desc()).all()
         return jsonify([product.to_dict() for product in products])
     except Exception as e:
         return jsonify({'error': f'Failed to fetch products: {str(e)}'}), 500
+
+@app.route('/api/images/<int:product_id>')
+@login_required
+def get_image(product_id):
+    try:
+        product = Product.query.get_or_404(product_id)
+        # Check if the product belongs to the current user
+        if product.user_id != current_user.id:
+            return jsonify({'error': 'Unauthorized'}), 403
+            
+        if not product.image_data:
+            return jsonify({'error': 'No image found'}), 404
+            
+        return send_file(
+            io.BytesIO(product.image_data),
+            mimetype=product.image_mime_type,
+            download_name=f"product_{product_id}.jpg"
+        )
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 if __name__ == '__main__':
     with app.app_context():
